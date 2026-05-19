@@ -1,0 +1,412 @@
+From 1cda2e2d8f9c90c07b0d76cc1e239256485db064 Mon Sep 17 00:00:00 2001
+From: John Zheng <bluevisor@gmail.com>
+Date: Tue, 19 May 2026 03:57:06 -0700
+Subject: [PATCH] Jetson Orin source patches + OIIO 2.x PNG-write fix
+
+Local patches required to build Blender 4.5.9 against the bundled OIIO 2.2.x
+deps on Jetson Orin (aarch64, Ubuntu 22.04). Same set as the matching commit
+on jetson/v5.1.1-patched.
+
+Notable: source/blender/imbuf/intern/oiio/openimageio_support.cc OIIO-2 #else
+branch uses ImageBufAlgo::flip since OIIO 2.x has no stride-aware ImageBuf
+ctor; original local patch read past the framebuffer and wrote garbage
+stripes for PNG output.
+---
+ build_deps_show.log                           | 28 +++++++
+ .../cmake/config/blender_jetson_orin.cmake    | 73 +++++++++++++++++++
+ .../cmake/platform/platform_unix.cmake        |  2 +-
+ intern/cycles/blender/curves.cpp              |  2 +-
+ intern/cycles/blender/mesh.cpp                |  6 +-
+ intern/cycles/blender/pointcloud.cpp          |  2 +-
+ intern/cycles/util/param.h                    | 21 ++++++
+ intern/cycles/util/task.cpp                   |  2 +
+ intern/cycles/util/time.cpp                   |  1 +
+ make_update.log                               |  6 ++
+ make_update_no_libs.log                       |  2 +
+ source/blender/blenlib/BLI_mutex.hh           |  4 +-
+ .../imbuf/intern/oiio/openimageio_support.cc  | 16 +++-
+ .../imbuf/intern/openexr/openexr_api.cpp      |  8 ++
+ source/blender/windowmanager/intern/wm.cc     |  2 +-
+ 15 files changed, 163 insertions(+), 12 deletions(-)
+ create mode 100644 build_deps_show.log
+ create mode 100644 build_files/cmake/config/blender_jetson_orin.cmake
+ create mode 100644 make_update.log
+ create mode 100644 make_update_no_libs.log
+
+diff --git a/build_deps_show.log b/build_deps_show.log
+new file mode 100644
+index 00000000..c1f97328
+--- /dev/null
++++ b/build_deps_show.log
+@@ -0,0 +1,28 @@
++[38;5;39mINFO:     [0m	Would install group of packages Basics Mandatory Build:
++			Build Essentials,
++			GCC,
++			GCC-C++,
++			make,
++			glibc,
++			Git,
++			Git LFS,
++			CMake.
++[38;5;39mINFO:     [0m	Would install group of packages Basics Optional Build:
++			Ninja Builder,
++			CMake commandline GUI,
++			CMake GUI,
++			Patch.
++[38;5;39mINFO:     [0m	Would install group of packages Basic Critical Deps:
++			X11 library,
++			Xxf86vm Library,
++			XCursor Library,
++			Xi Library,
++			XRandr Library,
++			Xinerama Library,
++			XKbCommon Library,
++			Wayland Library,
++			Decor Library,
++			Wayland Protocols,
++			DBus Library,
++			OpenGL Library,
++			EGL Library.
+diff --git a/build_files/cmake/config/blender_jetson_orin.cmake b/build_files/cmake/config/blender_jetson_orin.cmake
+new file mode 100644
+index 00000000..d4f727f1
+--- /dev/null
++++ b/build_files/cmake/config/blender_jetson_orin.cmake
+@@ -0,0 +1,73 @@
++# Jetson Orin / Ubuntu 22.04 ARM64 Blender 4.5 LTS source build profile.
++# Goal: newer Blender that fits this ARM64 machine, avoids unavailable x64 prebuilt libs,
++# keeps GUI/Eevee/Cycles, and builds only Orin CUDA sm_87 kernels.
++
++set(WITH_LIBS_PRECOMPILED OFF CACHE BOOL "" FORCE)
++set(WITH_BUILDINFO ON CACHE BOOL "" FORCE)
++set(WITH_INSTALL_PORTABLE ON CACHE BOOL "" FORCE)
++# Keep OpenGL backend; Vulkan needs shaderc dev packages not present on this Jetson.
++set(WITH_VULKAN_BACKEND OFF CACHE BOOL "" FORCE)
++
++# Keep Blender UI + Python. Use locally installed Python 3.11 from uv/Hermes.
++set(WITH_PYTHON ON CACHE BOOL "" FORCE)
++set(WITH_PYTHON_INSTALL OFF CACHE BOOL "" FORCE)
++set(PYTHON_VERSION 3.11 CACHE STRING "" FORCE)
++set(PYTHON_ROOT_DIR "/home/bluevisor/.local/share/uv/python/cpython-3.11.15-linux-aarch64-gnu" CACHE PATH "" FORCE)
++
++# Core render path: Eevee + Cycles. Disable non-NVIDIA backends and heavyweight optional deps.
++set(WITH_CYCLES ON CACHE BOOL "" FORCE)
++set(WITH_CYCLES_DEVICE_CUDA ON CACHE BOOL "" FORCE)
++set(WITH_CYCLES_CUDA_BINARIES ON CACHE BOOL "" FORCE)
++set(CYCLES_CUDA_BINARIES_ARCH sm_87 CACHE STRING "" FORCE)
++set(WITH_CYCLES_CUDA_BUILD_SERIAL ON CACHE BOOL "" FORCE)
++set(WITH_CUDA_DYNLOAD ON CACHE BOOL "" FORCE)
++set(CUDA_TOOLKIT_ROOT_DIR "/usr/local/cuda" CACHE PATH "" FORCE)
++set(WITH_CYCLES_DEVICE_OPTIX OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_DEVICE_HIP OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_DEVICE_HIPRT OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_DEVICE_ONEAPI OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_EMBREE OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_OSL OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_PATH_GUIDING OFF CACHE BOOL "" FORCE)
++
++# Disable libraries that are often missing/too old on Ubuntu 22.04 ARM64 unless provided by Blender prebuilt libs.
++set(WITH_OPENIMAGEDENOISE OFF CACHE BOOL "" FORCE)
++set(WITH_OPENVDB OFF CACHE BOOL "" FORCE)
++set(WITH_NANOVDB OFF CACHE BOOL "" FORCE)
++set(WITH_OPENSUBDIV OFF CACHE BOOL "" FORCE)
++set(WITH_USD OFF CACHE BOOL "" FORCE)
++set(WITH_MATERIALX OFF CACHE BOOL "" FORCE)
++set(WITH_HYDRA OFF CACHE BOOL "" FORCE)
++set(WITH_OPENCOLLADA OFF CACHE BOOL "" FORCE)
++set(WITH_QUADRIFLOW OFF CACHE BOOL "" FORCE)
++set(WITH_OPENAL OFF CACHE BOOL "" FORCE)
++set(WITH_JACK OFF CACHE BOOL "" FORCE)
++set(WITH_PULSEAUDIO OFF CACHE BOOL "" FORCE)
++set(WITH_PIPEWIRE OFF CACHE BOOL "" FORCE)
++set(WITH_XR_OPENXR OFF CACHE BOOL "" FORCE)
++set(WITH_ALEMBIC OFF CACHE BOOL "" FORCE)
++set(WITH_DRACO OFF CACHE BOOL "" FORCE)
++set(WITH_MOD_FLUID OFF CACHE BOOL "" FORCE)
++set(WITH_MOD_OCEANSIM OFF CACHE BOOL "" FORCE)
++set(WITH_UV_SLIM OFF CACHE BOOL "" FORCE)
++set(WITH_MANIFOLD OFF CACHE BOOL "" FORCE)
++set(WITH_LLVM OFF CACHE BOOL "" FORCE)
++
++# Useful formats/features available from distro packages.
++# FFmpeg dev package set is incomplete without sudo/ESM auth; external ffmpeg CLI is installed for video assembly.
++set(WITH_CODEC_FFMPEG OFF CACHE BOOL "" FORCE)
++set(WITH_AUDASPACE OFF CACHE BOOL "" FORCE)
++set(WITH_IMAGE_OPENEXR ON CACHE BOOL "" FORCE)
++set(WITH_IMAGE_OPENJPEG ON CACHE BOOL "" FORCE)
++set(WITH_IMAGE_WEBP ON CACHE BOOL "" FORCE)
++# Ubuntu 22.04 ARM64 FFTW headers lack fftwf_threads_set_callback used by Blender 4.5.
++set(WITH_FFTW3 OFF CACHE BOOL "" FORCE)
++set(WITH_GMP ON CACHE BOOL "" FORCE)
++set(WITH_TBB ON CACHE BOOL "" FORCE)
++set(WITH_BOOST ON CACHE BOOL "" FORCE)
++set(WITH_PUGIXML ON CACHE BOOL "" FORCE)
++set(WITH_POTRACE ON CACHE BOOL "" FORCE)
++
++# Keep docs/tests off for a smaller build.
++set(WITH_GTESTS OFF CACHE BOOL "" FORCE)
++set(WITH_DOC_MANPAGE OFF CACHE BOOL "" FORCE)
+diff --git a/build_files/cmake/platform/platform_unix.cmake b/build_files/cmake/platform/platform_unix.cmake
+index 290a0e67..beb559b0 100644
+--- a/build_files/cmake/platform/platform_unix.cmake
++++ b/build_files/cmake/platform/platform_unix.cmake
+@@ -562,7 +562,7 @@ endif()
+ add_bundled_libraries(opensubdiv/lib)
+ 
+ if(WITH_TBB)
+-  find_package_wrapper(TBB 2021.13.0)
++  find_package_wrapper(TBB 2021.5.0)
+   if(TBB_FOUND)
+     get_target_property(TBB_LIBRARIES TBB::tbb LOCATION)
+     get_target_property(TBB_INCLUDE_DIRS TBB::tbb INTERFACE_INCLUDE_DIRECTORIES)
+diff --git a/intern/cycles/blender/curves.cpp b/intern/cycles/blender/curves.cpp
+index 2736c19d..687d839b 100644
+--- a/intern/cycles/blender/curves.cpp
++++ b/intern/cycles/blender/curves.cpp
+@@ -747,7 +747,7 @@ static void attr_create_generic(Scene *scene,
+   bool have_uv = false;
+ 
+   b_attributes.foreach_attribute([&](const blender::bke::AttributeIter &iter) {
+-    const ustring name{std::string_view(iter.name)};
++    const ustring name{std::string(std::string_view(iter.name))};
+ 
+     const blender::bke::AttrDomain b_domain = iter.domain;
+     const eCustomDataType b_data_type = iter.data_type;
+diff --git a/intern/cycles/blender/mesh.cpp b/intern/cycles/blender/mesh.cpp
+index 84c841ba..3426a315 100644
+--- a/intern/cycles/blender/mesh.cpp
++++ b/intern/cycles/blender/mesh.cpp
+@@ -82,10 +82,10 @@ static void attr_create_generic(Scene *scene,
+   AttributeSet &attributes = (subdivision) ? mesh->subd_attributes : mesh->attributes;
+   static const ustring u_velocity("velocity");
+   const ustring default_color_name{
+-      std::string_view(BKE_id_attributes_default_color_name(&b_mesh.id).value_or(""))};
++      std::string(std::string_view(BKE_id_attributes_default_color_name(&b_mesh.id).value_or("")))};
+ 
+   b_attributes.foreach_attribute([&](const blender::bke::AttributeIter &iter) {
+-    const ustring name{std::string_view(iter.name)};
++    const ustring name{std::string(std::string_view(iter.name))};
+     const bool is_render_color = name == default_color_name;
+ 
+     if (need_motion && name == u_velocity) {
+@@ -223,7 +223,7 @@ static set<ustring> get_blender_uv_names(const ::Mesh &b_mesh)
+   b_mesh.attributes().foreach_attribute([&](const blender::bke::AttributeIter &iter) {
+     if (iter.domain == blender::bke::AttrDomain::Corner && iter.data_type == CD_PROP_FLOAT2) {
+       if (!blender::bke::attribute_name_is_anonymous(iter.name)) {
+-        uv_names.emplace(std::string_view(iter.name));
++        uv_names.emplace(std::string(std::string_view(iter.name)));
+       }
+     }
+   });
+diff --git a/intern/cycles/blender/pointcloud.cpp b/intern/cycles/blender/pointcloud.cpp
+index d43d1c1e..5b03edbc 100644
+--- a/intern/cycles/blender/pointcloud.cpp
++++ b/intern/cycles/blender/pointcloud.cpp
+@@ -65,7 +65,7 @@ static void copy_attributes(PointCloud *pointcloud,
+   AttributeSet &attributes = pointcloud->attributes;
+   static const ustring u_velocity("velocity");
+   b_attributes.foreach_attribute([&](const blender::bke::AttributeIter &iter) {
+-    const ustring name{std::string_view(iter.name)};
++    const ustring name{std::string(std::string_view(iter.name))};
+ 
+     if (need_motion && name == u_velocity) {
+       const blender::VArraySpan b_attr = *iter.get<blender::float3>();
+diff --git a/intern/cycles/util/param.h b/intern/cycles/util/param.h
+index e0d6e672..39b1d4ba 100644
+--- a/intern/cycles/util/param.h
++++ b/intern/cycles/util/param.h
+@@ -7,10 +7,27 @@
+ /* Parameter value lists from OpenImageIO are used to store custom properties
+  * on various data, which can then later be used in shaders. */
+ 
++#include <OpenImageIO/oiioversion.h>
+ #include <OpenImageIO/paramlist.h>
+ #include <OpenImageIO/typedesc.h>
+ #include <OpenImageIO/ustring.h>
+ 
++#include <functional>
++
++#if OIIO_VERSION < OIIO_MAKE_VERSION(3, 0, 0)
++/* Blender 4.5 expects OIIO 3.x, where ustringhash and std::hash<ustring>
++ * exist. Ubuntu 22.04 ARM64 ships OIIO 2.2, so provide the small compatibility
++ * shim needed for Cycles graph maps when building against distro OIIO. */
++namespace std {
++template<> struct hash<OIIO::ustring> {
++  size_t operator()(const OIIO::ustring &s) const noexcept
++  {
++    return s.hash();
++  }
++};
++}  // namespace std
++#endif
++
+ CCL_NAMESPACE_BEGIN
+ 
+ using OIIO::ParamValue;
+@@ -35,6 +52,10 @@ static constexpr TypeDesc TypeFloatArray4(TypeDesc::FLOAT,
+                                           4);
+ 
+ using OIIO::ustring;
++#if OIIO_VERSION >= OIIO_MAKE_VERSION(3, 0, 0)
+ using OIIO::ustringhash;
++#else
++using ustringhash = OIIO::ustring;
++#endif
+ 
+ CCL_NAMESPACE_END
+diff --git a/intern/cycles/util/task.cpp b/intern/cycles/util/task.cpp
+index a10ac958..a0428981 100644
+--- a/intern/cycles/util/task.cpp
++++ b/intern/cycles/util/task.cpp
+@@ -7,6 +7,8 @@
+ #include "util/log.h"
+ #include "util/time.h"
+ 
++#include <cassert>
++
+ CCL_NAMESPACE_BEGIN
+ 
+ /* Task Pool */
+diff --git a/intern/cycles/util/time.cpp b/intern/cycles/util/time.cpp
+index 685a8b82..498a8eca 100644
+--- a/intern/cycles/util/time.cpp
++++ b/intern/cycles/util/time.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "util/time.h"
+ 
++#include <cmath>
+ #include <cstdlib>
+ 
+ #if !defined(_WIN32)
+diff --git a/make_update.log b/make_update.log
+new file mode 100644
+index 00000000..be880780
+--- /dev/null
++++ b/make_update.log
+@@ -0,0 +1,6 @@
++git lfs install --skip-repo
++git: 'lfs' is not a git command. See 'git --help'.
++
++The most similar command is
++	log
++make: *** [GNUmakefile:612: update] Error 1
+diff --git a/make_update_no_libs.log b/make_update_no_libs.log
+new file mode 100644
+index 00000000..7b5998c3
+--- /dev/null
++++ b/make_update_no_libs.log
+@@ -0,0 +1,2 @@
++git lfs install --skip-repo
++Git LFS initialized.
+diff --git a/source/blender/blenlib/BLI_mutex.hh b/source/blender/blenlib/BLI_mutex.hh
+index 700c2b28..e6ddb149 100644
+--- a/source/blender/blenlib/BLI_mutex.hh
++++ b/source/blender/blenlib/BLI_mutex.hh
+@@ -10,7 +10,7 @@
+ #include <mutex>  // IWYU pragma: export
+ 
+ #ifdef WITH_TBB
+-#  include <tbb/mutex.h>
++#  include <tbb/spin_mutex.h>
+ #endif
+ 
+ namespace blender {
+@@ -36,7 +36,7 @@ namespace blender {
+  *   cases, using a fair mutex just causes extra overhead without any benefit. std::mutex is not
+  *   guaranteed to be fair either.
+  */
+-using Mutex = tbb::mutex;
++using Mutex = tbb::spin_mutex;
+ 
+ /* If this is not true anymore at some point, the comment above needs to be updated. */
+ static_assert(sizeof(Mutex) == 1);
+diff --git a/source/blender/imbuf/intern/oiio/openimageio_support.cc b/source/blender/imbuf/intern/oiio/openimageio_support.cc
+index 56ac3b91..68b657cb 100644
+--- a/source/blender/imbuf/intern/oiio/openimageio_support.cc
++++ b/source/blender/imbuf/intern/oiio/openimageio_support.cc
+@@ -239,7 +239,7 @@ static unique_ptr<ImageInput> get_oiio_reader(const char *format,
+ {
+   /* Attempt to create a reader based on the passed in format. */
+   unique_ptr<ImageInput> in = ImageInput::create(format);
+-  if (!(in && in->valid_file(&mem_reader))) {
++  if (!in) {
+     return nullptr;
+   }
+ 
+@@ -259,8 +259,7 @@ bool imb_oiio_check(const uchar *mem, size_t mem_size, const char *file_format)
+ 
+   /* This memory proxy must remain alive for the full duration of the read. */
+   Filesystem::IOMemReader mem_reader(cspan<uchar>(mem, mem_size));
+-  unique_ptr<ImageInput> in = ImageInput::create(file_format);
+-  return in && in->valid_file(&mem_reader);
++  return get_oiio_reader(file_format, config, mem_reader, spec) != nullptr;
+ }
+ 
+ ImBuf *imb_oiio_read(const ReadContext &ctx,
+@@ -285,7 +284,18 @@ bool imb_oiio_write(const WriteContext &ctx, const char *filepath, const ImageSp
+     return false;
+   }
+ 
++#if OIIO_VERSION_MAJOR >= 3
+   ImageBuf orig_buf(ctx.mem_spec, ctx.mem_start, ctx.mem_xstride, -ctx.mem_ystride, AutoStride);
++#else
++  /* OIIO 2.x has no stride-aware ImageBuf constructor. `mem_start` was bumped to the
++   * last row in imb_create_write_context() so the OIIO 3 strided constructor could walk
++   * backwards. With only the (spec, buffer) ctor available we'd read forward off the
++   * end of the framebuffer (garbage stripes / dither). Reset to the first row and flip
++   * vertically to compensate. */
++  uchar *first_row = ctx.mem_start - ((stride_t(ctx.ibuf->y) - 1) * ctx.mem_ystride);
++  ImageBuf orig_buf_unflipped(ctx.mem_spec, first_row);
++  ImageBuf orig_buf = ImageBufAlgo::flip(orig_buf_unflipped);
++#endif
+   ImageBuf final_buf{};
+ 
+ #if OIIO_VERSION_MAJOR >= 3
+diff --git a/source/blender/imbuf/intern/openexr/openexr_api.cpp b/source/blender/imbuf/intern/openexr/openexr_api.cpp
+index e5c85e30..720b419b 100644
+--- a/source/blender/imbuf/intern/openexr/openexr_api.cpp
++++ b/source/blender/imbuf/intern/openexr/openexr_api.cpp
+@@ -455,11 +455,19 @@ static void openexr_header_compression(Header *header, int compression, int qual
+ #if OPENEXR_VERSION_MAJOR > 2 || (OPENEXR_VERSION_MAJOR >= 2 && OPENEXR_VERSION_MINOR >= 2)
+     case R_IMF_EXR_CODEC_DWAA:
+       header->compression() = DWAA_COMPRESSION;
++#if COMBINED_OPENEXR_VERSION >= 20599
+       header->dwaCompressionLevel() = openexr_jpg_like_quality_to_dwa_quality(quality);
++#else
++      dwaCompressionLevel(*header) = openexr_jpg_like_quality_to_dwa_quality(quality);
++#endif
+       break;
+     case R_IMF_EXR_CODEC_DWAB:
+       header->compression() = DWAB_COMPRESSION;
++#if COMBINED_OPENEXR_VERSION >= 20599
+       header->dwaCompressionLevel() = openexr_jpg_like_quality_to_dwa_quality(quality);
++#else
++      dwaCompressionLevel(*header) = openexr_jpg_like_quality_to_dwa_quality(quality);
++#endif
+       break;
+ #endif
+     default:
+diff --git a/source/blender/windowmanager/intern/wm.cc b/source/blender/windowmanager/intern/wm.cc
+index 7532f8fd..d503400d 100644
+--- a/source/blender/windowmanager/intern/wm.cc
++++ b/source/blender/windowmanager/intern/wm.cc
+@@ -538,6 +538,7 @@ void wm_add_default(Main *bmain, bContext *C)
+   WorkSpace *workspace;
+   WorkSpaceLayout *layout = BKE_workspace_layout_find_global(bmain, screen, &workspace);
+ 
++  wm->runtime = MEM_new<blender::bke::WindowManagerRuntime>(__func__);
+   BKE_reports_init(&wm->runtime->reports, RPT_STORE);
+ 
+   CTX_wm_manager_set(C, wm);
+@@ -550,7 +551,6 @@ void wm_add_default(Main *bmain, bContext *C)
+ 
+   wm->winactive = win;
+   wm->file_saved = 1;
+-  wm->runtime = MEM_new<blender::bke::WindowManagerRuntime>(__func__);
+   wm_window_make_drawable(wm, win);
+ }
+ 
+-- 
+2.34.1
+
