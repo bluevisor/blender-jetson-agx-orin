@@ -1,0 +1,824 @@
+From 0a0b082c7632a17c00f1041f17f1bc1092c16997 Mon Sep 17 00:00:00 2001
+From: John Zheng <bluevisor@gmail.com>
+Date: Tue, 19 May 2026 03:56:59 -0700
+Subject: [PATCH 1/5] Jetson Orin source patches + OIIO 2.x PNG-write fix
+
+Local patches required to build Blender 5.1.1 against the bundled OIIO 2.2.x
+deps on Jetson Orin (aarch64, Ubuntu 22.04). Mix of:
+
+- build_files/cmake/platform/platform_unix.cmake: aarch64/Jetson tweaks
+- build_files/cmake/config/blender_jetson_orin.cmake: new Jetson preset
+- intern/cycles/*, intern/dualcon/*, intern/ghost/*: aarch64 build fixes
+- source/blender/imbuf/intern/openexr/openexr_api.cpp: OpenEXR 3.1 compat
+- source/blender/imbuf/intern/oiio/openimageio_support.cc:
+    OIIO 2.x compat (valid_file reverts) + the OIIO-2 stride-aware write fix
+    (#else branch uses ImageBufAlgo::flip since OIIO 2.x has no stride-aware
+    ImageBuf ctor; original local patch read past the framebuffer and wrote
+    garbage stripes for PNG output)
+- assorted .cc/.hh: aarch64 compile fixes
+
+Verified PNG headless render works after these patches.
+---
+ .../cmake/config/blender_jetson_orin.cmake    | 74 +++++++++++++++++++
+ .../cmake/platform/platform_unix.cmake        |  3 +
+ intern/cycles/blender/curves.cpp              |  8 +-
+ intern/cycles/blender/mesh.cpp                | 10 +--
+ intern/cycles/blender/pointcloud.cpp          |  2 +-
+ intern/cycles/util/colorspace.cpp             |  9 +++
+ intern/cycles/util/param.h                    | 18 +++++
+ intern/cycles/util/task.cpp                   |  2 +
+ intern/cycles/util/time.cpp                   |  1 +
+ intern/dualcon/intern/octree.cpp              |  4 +-
+ intern/ghost/intern/GHOST_NDOFManagerUnix.cc  |  5 +-
+ .../blenkernel/intern/mesh_validate.cc        |  4 +-
+ source/blender/blenlib/BLI_mutex.hh           |  4 +-
+ .../imbuf/intern/oiio/openimageio_support.cc  | 26 ++++++-
+ .../imbuf/intern/openexr/openexr_api.cpp      |  8 ++
+ .../intern/abstract_hierarchy_iterator.cc     | 10 +--
+ .../io/wavefront_obj/exporter/obj_exporter.cc |  4 +-
+ .../function/nodes/node_fn_format_string.cc   |  2 +-
+ 18 files changed, 166 insertions(+), 28 deletions(-)
+ create mode 100644 build_files/cmake/config/blender_jetson_orin.cmake
+
+diff --git a/build_files/cmake/config/blender_jetson_orin.cmake b/build_files/cmake/config/blender_jetson_orin.cmake
+new file mode 100644
+index 00000000000..9ebc8484966
+--- /dev/null
++++ b/build_files/cmake/config/blender_jetson_orin.cmake
+@@ -0,0 +1,74 @@
++# Jetson Orin / Ubuntu 22.04 ARM64 Blender 5.2.2 source build profile.
++# Goal: try newest Blender on this ARM64 machine with GUI/OpenGL/Eevee/Cycles/CUDA sm_87.
++
++set(WITH_LIBS_PRECOMPILED OFF CACHE BOOL "" FORCE)
++set(WITH_BUILDINFO ON CACHE BOOL "" FORCE)
++set(WITH_INSTALL_PORTABLE ON CACHE BOOL "" FORCE)
++set(CMAKE_INSTALL_PREFIX "/home/bluevisor/Developer/blender-5.2.2-jetson-install" CACHE PATH "" FORCE)
++
++# Keep OpenGL backend; Vulkan needs shaderc dev packages not present on this Jetson.
++set(WITH_VULKAN_BACKEND OFF CACHE BOOL "" FORCE)
++
++# Keep Blender UI + Python. Use locally installed Python from uv/Hermes.
++set(WITH_PYTHON ON CACHE BOOL "" FORCE)
++set(WITH_PYTHON_INSTALL OFF CACHE BOOL "" FORCE)
++set(PYTHON_VERSION 3.13 CACHE STRING "" FORCE)
++set(PYTHON_ROOT_DIR "/home/bluevisor/.local/share/uv/python/cpython-3.13-linux-aarch64-gnu" CACHE PATH "" FORCE)
++
++# Core render path: Eevee + Cycles CUDA for Orin.
++set(WITH_CYCLES ON CACHE BOOL "" FORCE)
++set(WITH_CYCLES_DEVICE_CUDA ON CACHE BOOL "" FORCE)
++set(WITH_CYCLES_CUDA_BINARIES ON CACHE BOOL "" FORCE)
++set(CYCLES_CUDA_BINARIES_ARCH sm_87 CACHE STRING "" FORCE)
++set(WITH_CYCLES_CUDA_BUILD_SERIAL ON CACHE BOOL "" FORCE)
++set(WITH_CUDA_DYNLOAD ON CACHE BOOL "" FORCE)
++set(CUDA_TOOLKIT_ROOT_DIR "/usr/local/cuda" CACHE PATH "" FORCE)
++set(WITH_CYCLES_DEVICE_OPTIX OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_DEVICE_HIP OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_DEVICE_HIPRT OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_DEVICE_ONEAPI OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_EMBREE OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_OSL OFF CACHE BOOL "" FORCE)
++set(WITH_CYCLES_PATH_GUIDING OFF CACHE BOOL "" FORCE)
++
++# Disable libraries that are often missing/too old on Ubuntu 22.04 ARM64 unless provided locally.
++set(WITH_OPENIMAGEDENOISE OFF CACHE BOOL "" FORCE)
++set(WITH_OPENVDB OFF CACHE BOOL "" FORCE)
++set(WITH_NANOVDB OFF CACHE BOOL "" FORCE)
++set(WITH_OPENSUBDIV OFF CACHE BOOL "" FORCE)
++set(WITH_USD OFF CACHE BOOL "" FORCE)
++set(WITH_MATERIALX OFF CACHE BOOL "" FORCE)
++set(WITH_HYDRA OFF CACHE BOOL "" FORCE)
++set(WITH_OPENCOLLADA OFF CACHE BOOL "" FORCE)
++set(WITH_QUADRIFLOW OFF CACHE BOOL "" FORCE)
++set(WITH_OPENAL OFF CACHE BOOL "" FORCE)
++set(WITH_JACK OFF CACHE BOOL "" FORCE)
++set(WITH_PULSEAUDIO OFF CACHE BOOL "" FORCE)
++set(WITH_PIPEWIRE OFF CACHE BOOL "" FORCE)
++set(WITH_XR_OPENXR OFF CACHE BOOL "" FORCE)
++set(WITH_ALEMBIC OFF CACHE BOOL "" FORCE)
++set(WITH_DRACO OFF CACHE BOOL "" FORCE)
++set(WITH_MOD_FLUID OFF CACHE BOOL "" FORCE)
++set(WITH_MOD_OCEANSIM OFF CACHE BOOL "" FORCE)
++set(WITH_UV_SLIM OFF CACHE BOOL "" FORCE)
++set(WITH_MANIFOLD OFF CACHE BOOL "" FORCE)
++set(WITH_LLVM OFF CACHE BOOL "" FORCE)
++set(WITH_LIBMV OFF CACHE BOOL "" FORCE)
++set(WITH_LIBMV_SCHUR_SPECIALIZATIONS OFF CACHE BOOL "" FORCE)
++
++# Useful formats/features available from distro/local packages.
++set(WITH_CODEC_FFMPEG OFF CACHE BOOL "" FORCE)
++set(WITH_AUDASPACE OFF CACHE BOOL "" FORCE)
++set(WITH_IMAGE_OPENEXR ON CACHE BOOL "" FORCE)
++set(WITH_IMAGE_OPENJPEG ON CACHE BOOL "" FORCE)
++set(WITH_IMAGE_WEBP ON CACHE BOOL "" FORCE)
++set(WITH_FFTW3 OFF CACHE BOOL "" FORCE)
++set(WITH_GMP ON CACHE BOOL "" FORCE)
++set(WITH_TBB ON CACHE BOOL "" FORCE)
++set(WITH_BOOST ON CACHE BOOL "" FORCE)
++set(WITH_PUGIXML ON CACHE BOOL "" FORCE)
++set(WITH_POTRACE ON CACHE BOOL "" FORCE)
++
++# Smaller build.
++set(WITH_GTESTS OFF CACHE BOOL "" FORCE)
++set(WITH_DOC_MANPAGE OFF CACHE BOOL "" FORCE)
+diff --git a/build_files/cmake/platform/platform_unix.cmake b/build_files/cmake/platform/platform_unix.cmake
+index 4719eb4b87e..862b9d0c3d5 100644
+--- a/build_files/cmake/platform/platform_unix.cmake
++++ b/build_files/cmake/platform/platform_unix.cmake
+@@ -263,6 +263,9 @@ else()
+ endif()
+ 
+ find_package_wrapper(OpenEXR REQUIRED)
++if(TARGET OpenEXR::IlmImf AND NOT TARGET OpenEXR::OpenEXR)
++  add_library(OpenEXR::OpenEXR ALIAS OpenEXR::IlmImf)
++endif()
+ 
+ if(DEFINED OpenEXR_DIR)
+   mark_as_advanced(OpenEXR_DIR)
+diff --git a/intern/cycles/blender/curves.cpp b/intern/cycles/blender/curves.cpp
+index 5dd0313e4bd..36cfc68da06 100644
+--- a/intern/cycles/blender/curves.cpp
++++ b/intern/cycles/blender/curves.cpp
+@@ -656,7 +656,7 @@ void BlenderSync::sync_particle_hair(Hair *hair,
+     });
+ 
+     for (const int vcol_num : vcol_names.index_range()) {
+-      const ustring name = ustring(std::string_view(vcol_names[vcol_num]));
++      const ustring name = ustring(std::string(vcol_names[vcol_num]));
+       if (!hair->need_attribute(scene, name)) {
+         continue;
+       }
+@@ -681,9 +681,9 @@ void BlenderSync::sync_particle_hair(Hair *hair,
+   /* create UV attributes */
+   if (!motion) {
+     const blender::VectorSet<blender::StringRefNull> uv_names = b_mesh.uv_map_names();
+-    const ustring default_name = ustring(std::string_view(b_mesh.default_uv_map_name()));
++    const ustring default_name = ustring(std::string(b_mesh.default_uv_map_name()));
+     for (const int uv_num : uv_names.index_range()) {
+-      const ustring name = ustring(std::string_view(uv_names[uv_num]));
++      const ustring name = ustring(std::string(uv_names[uv_num]));
+       const bool active_render = name == default_name;
+       const AttributeStandard std = (active_render) ? ATTR_STD_UV : ATTR_STD_NONE;
+ 
+@@ -772,7 +772,7 @@ static void attr_create_generic(Scene *scene,
+   bool have_uv = false;
+ 
+   b_attributes.foreach_attribute([&](const blender::bke::AttributeIter &iter) {
+-    const ustring name{std::string_view(iter.name)};
++    const ustring name{std::string(iter.name)};
+ 
+     const blender::bke::AttrDomain b_domain = iter.domain;
+     const blender::bke::AttrType b_data_type = iter.data_type;
+diff --git a/intern/cycles/blender/mesh.cpp b/intern/cycles/blender/mesh.cpp
+index 3b76da05403..813c7930096 100644
+--- a/intern/cycles/blender/mesh.cpp
++++ b/intern/cycles/blender/mesh.cpp
+@@ -104,10 +104,10 @@ static void attr_create_generic(Scene *scene,
+   AttributeSet &attributes = (subdivision) ? mesh->subd_attributes : mesh->attributes;
+   static const ustring u_velocity("velocity");
+   const ustring default_color_name{
+-      std::string_view(BKE_id_attributes_default_color_name(&b_mesh.id).value_or(""))};
++      std::string(BKE_id_attributes_default_color_name(&b_mesh.id).value_or(""))};
+ 
+   b_attributes.foreach_attribute([&](const blender::bke::AttributeIter &iter) {
+-    const ustring name{std::string_view(iter.name)};
++    const ustring name{std::string(iter.name)};
+     const bool is_render_color = name == default_color_name;
+ 
+     if (need_motion && name == u_velocity) {
+@@ -266,7 +266,7 @@ static set<ustring> get_blender_uv_names(const blender::Mesh &b_mesh)
+         iter.data_type == blender::bke::AttrType::Float2)
+     {
+       if (!blender::bke::attribute_name_is_anonymous(iter.name)) {
+-        uv_names.emplace(std::string_view(iter.name));
++        uv_names.emplace(std::string(iter.name));
+       }
+     }
+   });
+@@ -281,7 +281,7 @@ static void attr_create_uv_map(Scene *scene,
+ {
+   const blender::Span<blender::int3> corner_tris = b_mesh.corner_tris();
+   const blender::bke::AttributeAccessor b_attributes = b_mesh.attributes();
+-  const ustring render_name(std::string_view(b_mesh.default_uv_map_name()));
++  const ustring render_name(std::string(b_mesh.default_uv_map_name()));
+   if (blender_uv_names.empty()) {
+     return;
+   }
+@@ -332,7 +332,7 @@ static void attr_create_subd_uv_map(Scene *scene,
+   }
+ 
+   const blender::bke::AttributeAccessor b_attributes = b_mesh.attributes();
+-  const ustring render_name(std::string_view(b_mesh.default_uv_map_name()));
++  const ustring render_name(std::string(b_mesh.default_uv_map_name()));
+   for (const ustring &uv_name : blender_uv_names) {
+     const bool active_render = uv_name == render_name;
+     const AttributeStandard uv_std = (active_render) ? ATTR_STD_UV : ATTR_STD_NONE;
+diff --git a/intern/cycles/blender/pointcloud.cpp b/intern/cycles/blender/pointcloud.cpp
+index 0703802db66..986177d45bc 100644
+--- a/intern/cycles/blender/pointcloud.cpp
++++ b/intern/cycles/blender/pointcloud.cpp
+@@ -64,7 +64,7 @@ static void copy_attributes(PointCloud *pointcloud,
+   AttributeSet &attributes = pointcloud->attributes;
+   static const ustring u_velocity("velocity");
+   b_attributes.foreach_attribute([&](const blender::bke::AttributeIter &iter) {
+-    const ustring name{std::string_view(iter.name)};
++    const ustring name{std::string(iter.name)};
+ 
+     if (need_motion && name == u_velocity) {
+       const blender::VArraySpan b_attr = *iter.get<blender::float3>();
+diff --git a/intern/cycles/util/colorspace.cpp b/intern/cycles/util/colorspace.cpp
+index 8f91abcb11a..7e66bf19a44 100644
+--- a/intern/cycles/util/colorspace.cpp
++++ b/intern/cycles/util/colorspace.cpp
+@@ -84,6 +84,15 @@ static void check_invalidate_caches()
+     }
+   }
+ }
++#else
++static thread_mutex cache_scene_linear_interop_id_mutex;
++static bool cache_scene_linear_interop_id_done = false;
++static const char *cache_scene_linear_interop_id = "";
++static const char *cache_scene_linear_srgb_interop_id = "";
++
++static void check_invalidate_caches()
++{
++}
+ #endif
+ 
+ ColorSpaceProcessor *ColorSpaceManager::get_processor(ustring colorspace)
+diff --git a/intern/cycles/util/param.h b/intern/cycles/util/param.h
+index e0d6e672850..edd7d7d4b98 100644
+--- a/intern/cycles/util/param.h
++++ b/intern/cycles/util/param.h
+@@ -7,10 +7,24 @@
+ /* Parameter value lists from OpenImageIO are used to store custom properties
+  * on various data, which can then later be used in shaders. */
+ 
++#include <OpenImageIO/oiioversion.h>
+ #include <OpenImageIO/paramlist.h>
+ #include <OpenImageIO/typedesc.h>
+ #include <OpenImageIO/ustring.h>
+ 
++#include <functional>
++
++#if OIIO_VERSION < OIIO_MAKE_VERSION(3, 0, 0)
++namespace std {
++template<> struct hash<OIIO::ustring> {
++  size_t operator()(const OIIO::ustring &s) const noexcept
++  {
++    return s.hash();
++  }
++};
++}  // namespace std
++#endif
++
+ CCL_NAMESPACE_BEGIN
+ 
+ using OIIO::ParamValue;
+@@ -35,6 +49,10 @@ static constexpr TypeDesc TypeFloatArray4(TypeDesc::FLOAT,
+                                           4);
+ 
+ using OIIO::ustring;
++#if OIIO_VERSION >= OIIO_MAKE_VERSION(3, 0, 0)
+ using OIIO::ustringhash;
++#else
++using ustringhash = OIIO::ustring;
++#endif
+ 
+ CCL_NAMESPACE_END
+diff --git a/intern/cycles/util/task.cpp b/intern/cycles/util/task.cpp
+index fe0d0196691..0d1a26f90fc 100644
+--- a/intern/cycles/util/task.cpp
++++ b/intern/cycles/util/task.cpp
+@@ -7,6 +7,8 @@
+ #include "util/log.h"
+ #include "util/time.h"
+ 
++#include <cassert>
++
+ CCL_NAMESPACE_BEGIN
+ 
+ /* Task Pool */
+diff --git a/intern/cycles/util/time.cpp b/intern/cycles/util/time.cpp
+index 348ec8c77bf..5cb21280eca 100644
+--- a/intern/cycles/util/time.cpp
++++ b/intern/cycles/util/time.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <chrono>
+ #include <cstdlib>
++#include <cmath>
+ 
+ #if !defined(_WIN32)
+ #  include <sys/time.h>
+diff --git a/intern/dualcon/intern/octree.cpp b/intern/dualcon/intern/octree.cpp
+index aac041848cc..93283818e8d 100644
+--- a/intern/dualcon/intern/octree.cpp
++++ b/intern/dualcon/intern/octree.cpp
+@@ -2183,8 +2183,8 @@ void Octree::countIntersection(Node *node, int height, int &nedge, int &ncell, i
+ /* from http://eigen.tuxfamily.org/bz/show_bug.cgi?id=257 */
+ static void pseudoInverse(const Eigen::Matrix3f &a, Eigen::Matrix3f &result, float tolerance)
+ {
+-  const int Options = Eigen::ComputeFullU | Eigen::ComputeFullV;
+-  Eigen::JacobiSVD<Eigen::Matrix3f, Options> svd = a.jacobiSvd<Options>();
++  const unsigned int Options = Eigen::ComputeFullU | Eigen::ComputeFullV;
++  Eigen::JacobiSVD<Eigen::Matrix3f> svd = a.jacobiSvd(Options);
+ 
+   result = svd.matrixV() *
+            Eigen::Vector3f((svd.singularValues().array().abs() > tolerance)
+diff --git a/intern/ghost/intern/GHOST_NDOFManagerUnix.cc b/intern/ghost/intern/GHOST_NDOFManagerUnix.cc
+index cbc44de5a13..3fb58e15902 100644
+--- a/intern/ghost/intern/GHOST_NDOFManagerUnix.cc
++++ b/intern/ghost/intern/GHOST_NDOFManagerUnix.cc
+@@ -36,8 +36,11 @@ GHOST_NDOFManagerUnix::GHOST_NDOFManagerUnix(GHOST_System &sys)
+     CLOG_DEBUG(&LOG, "'spacenavd' found at\"%s\"", spnav_sock_path);
+     available_ = true;
+ 
+-    /* Only used for logging as of LIBSPNAV 1.2. */
++    /* Only used for logging as of LIBSPNAV 1.2.
++     * Ubuntu 22.04's libspnav headers do not provide this newer helper. */
++#ifdef SPNAV_VERSION_MAJOR
+     spnav_client_name("blender");
++#endif
+ 
+     /* determine exactly which device (if any) is plugged in */
+ 
+diff --git a/source/blender/blenkernel/intern/mesh_validate.cc b/source/blender/blenkernel/intern/mesh_validate.cc
+index aa0def23b73..81fd9cbe296 100644
+--- a/source/blender/blenkernel/intern/mesh_validate.cc
++++ b/source/blender/blenkernel/intern/mesh_validate.cc
+@@ -64,7 +64,9 @@ class ErrorMessages {
+     if (!verbose_) {
+       return;
+     }
+-    this->add(fmt::format(fmt::runtime(fmt), args...));
++    /* Ubuntu 22.04 provides fmt 8.x, where fmt::runtime() cannot wrap an
++     * already-typed fmt::format_string. Format it directly instead. */
++    this->add(fmt::format(fmt, std::forward<T>(args)...));
+   }
+ };
+ 
+diff --git a/source/blender/blenlib/BLI_mutex.hh b/source/blender/blenlib/BLI_mutex.hh
+index 1e8ecb79f9e..69528e6f2a8 100644
+--- a/source/blender/blenlib/BLI_mutex.hh
++++ b/source/blender/blenlib/BLI_mutex.hh
+@@ -10,7 +10,7 @@
+ #include <mutex>  // IWYU pragma: export
+ 
+ #ifdef WITH_TBB
+-#  include <tbb/mutex.h>
++#  include <tbb/spin_mutex.h>
+ #endif
+ 
+ namespace blender {
+@@ -36,7 +36,7 @@ namespace blender {
+  *   cases, using a fair mutex just causes extra overhead without any benefit. std::mutex is not
+  *   guaranteed to be fair either.
+  */
+-using Mutex = tbb::mutex;
++using Mutex = tbb::spin_mutex;
+ 
+ /* If this is not true anymore at some point, the comment above needs to be updated. */
+ static_assert(sizeof(Mutex) == 1);
+diff --git a/source/blender/imbuf/intern/oiio/openimageio_support.cc b/source/blender/imbuf/intern/oiio/openimageio_support.cc
+index de1e87db4c9..59dbf4f93cd 100644
+--- a/source/blender/imbuf/intern/oiio/openimageio_support.cc
++++ b/source/blender/imbuf/intern/oiio/openimageio_support.cc
+@@ -271,7 +271,7 @@ static unique_ptr<ImageInput> get_oiio_reader(const char *format,
+ {
+   /* Attempt to create a reader based on the passed in format. */
+   unique_ptr<ImageInput> in = ImageInput::create(format);
+-  if (!(in && in->valid_file(&mem_reader))) {
++  if (!in) {
+     return nullptr;
+   }
+ 
+@@ -292,7 +292,7 @@ bool imb_oiio_check(const uchar *mem, size_t mem_size, const char *file_format)
+   /* This memory proxy must remain alive for the full duration of the read. */
+   Filesystem::IOMemReader mem_reader(cspan<uchar>(mem, mem_size));
+   unique_ptr<ImageInput> in = ImageInput::create(file_format);
+-  return in && in->valid_file(&mem_reader);
++  return bool(in);
+ }
+ 
+ ImBuf *imb_oiio_read(const ReadContext &ctx,
+@@ -310,6 +310,24 @@ ImBuf *imb_oiio_read(const ReadContext &ctx,
+   return get_oiio_ibuf(in.get(), ctx, r_colorspace);
+ }
+ 
++/* Wrap the bottom-up #ImBuf pixels of `ctx` (where `mem_start` points at the last row) in a
++ * top-down #ImageBuf. */
++static ImageBuf oiio_write_source_buf(const WriteContext &ctx)
++{
++#if OIIO_VERSION >= OIIO_MAKE_VERSION(3, 0, 0)
++  return ImageBuf(ctx.mem_spec, ctx.mem_start, ctx.mem_xstride, -ctx.mem_ystride, AutoStride);
++#else
++  /* OIIO 2.x has no stride-aware ImageBuf constructor. `mem_start` was bumped to the
++   * last row in imb_create_write_context() so the OIIO 3 strided constructor could walk
++   * backwards. With only the (spec, buffer) ctor available we'd read forward off the
++   * end of the framebuffer (garbage stripes / dither). Reset to the first row and flip
++   * vertically to compensate. */
++  uchar *first_row = ctx.mem_start - ((stride_t(ctx.ibuf->y) - 1) * ctx.mem_ystride);
++  ImageBuf orig_buf_unflipped(ctx.mem_spec, first_row);
++  return ImageBufAlgo::flip(orig_buf_unflipped);
++#endif
++}
++
+ static void oiio_write_prepare(const ImageSpec &file_spec, ImageBuf &orig_buf, ImageBuf &final_buf)
+ {
+ #if OIIO_VERSION_MAJOR >= 3
+@@ -379,7 +397,7 @@ bool imb_oiio_write(const WriteContext &ctx, const char *filepath, const ImageSp
+     return false;
+   }
+ 
+-  ImageBuf orig_buf(ctx.mem_spec, ctx.mem_start, ctx.mem_xstride, -ctx.mem_ystride, AutoStride);
++  ImageBuf orig_buf = oiio_write_source_buf(ctx);
+   ImageBuf final_buf{};
+ 
+   oiio_write_prepare(file_spec, orig_buf, final_buf);
+@@ -407,7 +425,7 @@ Vector<uint8_t> imb_oiio_write_buffer(const WriteContext &ctx, const ImageSpec &
+     return {};
+   }
+ 
+-  ImageBuf orig_buf(ctx.mem_spec, ctx.mem_start, ctx.mem_xstride, -ctx.mem_ystride, AutoStride);
++  ImageBuf orig_buf = oiio_write_source_buf(ctx);
+   ImageBuf final_buf{};
+ 
+   oiio_write_prepare(file_spec, orig_buf, final_buf);
+diff --git a/source/blender/imbuf/intern/openexr/openexr_api.cpp b/source/blender/imbuf/intern/openexr/openexr_api.cpp
+index 7016740e75f..67ab070edc4 100644
+--- a/source/blender/imbuf/intern/openexr/openexr_api.cpp
++++ b/source/blender/imbuf/intern/openexr/openexr_api.cpp
+@@ -447,11 +447,19 @@ static void openexr_header_compression(Header *header, int compression, int qual
+ #if OPENEXR_VERSION_MAJOR > 2 || (OPENEXR_VERSION_MAJOR >= 2 && OPENEXR_VERSION_MINOR >= 2)
+     case R_IMF_EXR_CODEC_DWAA:
+       header->compression() = DWAA_COMPRESSION;
++#if COMBINED_OPENEXR_VERSION >= 20599
+       header->dwaCompressionLevel() = openexr_jpg_like_quality_to_dwa_compression_level(quality);
++#else
++      dwaCompressionLevel(*header) = openexr_jpg_like_quality_to_dwa_compression_level(quality);
++#endif
+       break;
+     case R_IMF_EXR_CODEC_DWAB:
+       header->compression() = DWAB_COMPRESSION;
++#if COMBINED_OPENEXR_VERSION >= 20599
+       header->dwaCompressionLevel() = openexr_jpg_like_quality_to_dwa_compression_level(quality);
++#else
++      dwaCompressionLevel(*header) = openexr_jpg_like_quality_to_dwa_compression_level(quality);
++#endif
+       break;
+ #endif
+ #if COMBINED_OPENEXR_VERSION >= 30400
+diff --git a/source/blender/io/common/intern/abstract_hierarchy_iterator.cc b/source/blender/io/common/intern/abstract_hierarchy_iterator.cc
+index 4dc0b12f2ff..a7abd0dad0b 100644
+--- a/source/blender/io/common/intern/abstract_hierarchy_iterator.cc
++++ b/source/blender/io/common/intern/abstract_hierarchy_iterator.cc
+@@ -258,19 +258,19 @@ void AbstractHierarchyIterator::debug_print_export_graph(const ExportGraph &grap
+     const Object *const duplicator = parent_info.duplicated_by;
+ 
+     if (duplicator != nullptr) {
+-      fmt::println("    DU {} (as dupped by {}):",
++      fmt::print("    DU {} (as dupped by {}):\n",
+                    export_parent == nullptr ? "-null-" : (export_parent->id.name + 2),
+                    duplicator->id.name + 2);
+     }
+     else {
+-      fmt::println("    OB {}:",
++      fmt::print("    OB {}:\n",
+                    export_parent == nullptr ? "-null-" : (export_parent->id.name + 2));
+     }
+ 
+     total_graph_size += item.value.size();
+     for (HierarchyContext *child_ctx : item.value) {
+       if (child_ctx->duplicator == nullptr) {
+-        fmt::println("       - {}{}{}",
++        fmt::print("       - {}{}{}\n",
+                      child_ctx->export_name.c_str(),
+                      child_ctx->weak_export ? " (weak)" : "",
+                      child_ctx->original_export_path.empty() ?
+@@ -278,7 +278,7 @@ void AbstractHierarchyIterator::debug_print_export_graph(const ExportGraph &grap
+                          (std::string("ref ") + child_ctx->original_export_path).c_str());
+       }
+       else {
+-        fmt::println("       - {} (dup by {}{}) {}",
++        fmt::print("       - {} (dup by {}{}) {}\n",
+                      child_ctx->export_name.c_str(),
+                      child_ctx->duplicator->id.name + 2,
+                      child_ctx->weak_export ? ", weak" : "",
+@@ -288,7 +288,7 @@ void AbstractHierarchyIterator::debug_print_export_graph(const ExportGraph &grap
+       }
+     }
+   }
+-  fmt::println("    (Total graph size: {} objects)", total_graph_size);
++  fmt::print("    (Total graph size: {} objects)\n", total_graph_size);
+ }
+ 
+ void AbstractHierarchyIterator::export_graph_construct()
+diff --git a/source/blender/io/wavefront_obj/exporter/obj_exporter.cc b/source/blender/io/wavefront_obj/exporter/obj_exporter.cc
+index 6e9368e07fc..f039a8ee5f8 100644
+--- a/source/blender/io/wavefront_obj/exporter/obj_exporter.cc
++++ b/source/blender/io/wavefront_obj/exporter/obj_exporter.cc
+@@ -395,7 +395,7 @@ void exporter_main(bContext *C, const OBJExportParams &export_params)
+ 
+   /* Single frame export, i.e. no animation. */
+   if (!export_params.export_animation) {
+-    fmt::println("Writing to {}", filepath);
++    fmt::print("Writing to {}\n", filepath);
+     export_frame(obj_depsgraph.get(), export_params, filepath);
+     return;
+   }
+@@ -413,7 +413,7 @@ void exporter_main(bContext *C, const OBJExportParams &export_params)
+ 
+     scene->r.cfra = frame;
+     obj_depsgraph.update_for_newframe();
+-    fmt::println("Writing to {}", filepath_with_frames);
++    fmt::print("Writing to {}\n", filepath_with_frames);
+     export_frame(obj_depsgraph.get(), export_params, filepath_with_frames);
+   }
+   scene->r.cfra = original_frame;
+diff --git a/source/blender/nodes/function/nodes/node_fn_format_string.cc b/source/blender/nodes/function/nodes/node_fn_format_string.cc
+index 5730d128140..4a82c3bf3f6 100644
+--- a/source/blender/nodes/function/nodes/node_fn_format_string.cc
++++ b/source/blender/nodes/function/nodes/node_fn_format_string.cc
+@@ -454,7 +454,7 @@ static std::optional<ProcessedPythonCompatibleFormat> preprocess_python_compatib
+   return result;
+ }
+ 
+-static void format_with_fmt(const fmt::runtime_format_string<> format,
++static void format_with_fmt(const fmt::basic_runtime<char> format,
+                             const GVArray &input,
+                             const GVArray *widths,
+                             const GVArray *precisions,
+-- 
+2.34.1
+
+
+From b798393ce8c6075585d60e9ac4e6d611c338c8e7 Mon Sep 17 00:00:00 2001
+From: John Zheng <bluevisor@gmail.com>
+Date: Mon, 19 Oct 2026 17:54:01 -0700
+Subject: [PATCH 2/5] Cycles: build image_maketx against OIIO 2.2 (no
+ OIIO_ALLOCA_SPAN / span getpixel)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ intern/cycles/util/image_maketx.cpp | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/intern/cycles/util/image_maketx.cpp b/intern/cycles/util/image_maketx.cpp
+index 31681c192d5..94686541304 100644
+--- a/intern/cycles/util/image_maketx.cpp
++++ b/intern/cycles/util/image_maketx.cpp
+@@ -128,7 +128,7 @@ static bool resize_block_(OIIO::ImageBuf &dst,
+   int x0 = roi.xbegin, x1 = roi.xend, y0 = roi.ybegin, y1 = roi.yend;
+ 
+   const ImageSpec &dstspec(dst.spec());
+-  OIIO::span<float> pel = OIIO::OIIO_ALLOCA_SPAN(float, dstspec.nchannels);
++  OIIO::span<float> pel(OIIO_ALLOCA(float, dstspec.nchannels), dstspec.nchannels);
+   float xoffset = (float)dstspec.x;
+   float yoffset = (float)dstspec.y;
+   float xscale = 1.0f / (float)dstspec.width;
+@@ -244,8 +244,8 @@ static bool resize_block(OIIO::ImageBuf &dst,
+ static void fix_latl_edges(OIIO::ImageBuf &buf)
+ {
+   int n = buf.nchannels();
+-  OIIO::span<float> left = OIIO::OIIO_ALLOCA_SPAN(float, n);
+-  OIIO::span<float> right = OIIO::OIIO_ALLOCA_SPAN(float, n);
++  OIIO::span<float> left(OIIO_ALLOCA(float, n), n);
++  OIIO::span<float> right(OIIO_ALLOCA(float, n), n);
+ 
+   /* Make the whole first and last row be solid, since they are exactly on the pole. */
+   float wscale = 1.0f / (buf.spec().width);
+@@ -256,7 +256,7 @@ static void fix_latl_edges(OIIO::ImageBuf &buf)
+       left[c] = 0.0f;
+     }
+     for (int x = buf.xbegin(); x < buf.xend(); ++x) {
+-      buf.getpixel(x, y, right);
++      buf.getpixel(x, y, right.data(), right.size());
+       for (int c = 0; c < n; ++c) {
+         left[c] += right[c];
+       }
+@@ -265,19 +265,19 @@ static void fix_latl_edges(OIIO::ImageBuf &buf)
+       left[c] *= wscale;
+     }
+     for (int x = buf.xbegin(); x < buf.xend(); ++x) {
+-      buf.setpixel(x, y, left);
++      buf.setpixel(x, y, left.data(), left.size());
+     }
+   }
+ 
+   /* Make the left and right match, since they are both right on the prime meridian. */
+   for (int y = buf.ybegin(); y < buf.yend(); ++y) {
+-    buf.getpixel(buf.xbegin(), y, left);
+-    buf.getpixel(buf.xend() - 1, y, right);
++    buf.getpixel(buf.xbegin(), y, left.data(), left.size());
++    buf.getpixel(buf.xend() - 1, y, right.data(), right.size());
+     for (int c = 0; c < n; ++c) {
+       left[c] = 0.5f * left[c] + 0.5f * right[c];
+     }
+-    buf.setpixel(buf.xbegin(), y, left);
+-    buf.setpixel(buf.xend() - 1, y, left);
++    buf.setpixel(buf.xbegin(), y, left.data(), left.size());
++    buf.setpixel(buf.xend() - 1, y, left.data(), left.size());
+   }
+ }
+ 
+-- 
+2.34.1
+
+
+From c31dcd8ced9226ffe3259cc93045cc357e436d06 Mon Sep 17 00:00:00 2001
+From: John Zheng <bluevisor@gmail.com>
+Date: Mon, 19 Oct 2026 17:56:10 -0700
+Subject: [PATCH 3/5] BLI: make UString build against OIIO 2.2
+
+OIIO 2.2 ustring is not trivially copyable (breaks std::atomic<UString>), has no
+std::string_view ctor, no Strutil::strhash64 and no OpenImageIO:: namespace alias.
+On OIIO < 2.4 store the interned char pointer and hash with Strutil::strhash,
+which matches ustring::hash() there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ source/blender/blenlib/BLI_ustring.hh | 49 +++++++++++++++++++++------
+ 1 file changed, 39 insertions(+), 10 deletions(-)
+
+diff --git a/source/blender/blenlib/BLI_ustring.hh b/source/blender/blenlib/BLI_ustring.hh
+index 7f8f3f291c7..d117c6c7487 100644
+--- a/source/blender/blenlib/BLI_ustring.hh
++++ b/source/blender/blenlib/BLI_ustring.hh
+@@ -28,11 +28,35 @@ class UString {
+    * operator overloads (especially equality comparison between UString, StringRef, std::string,
+    * std::string_view, OpenImageIO::string_view, etc.).
+    */
+-  OpenImageIO::ustring ustr_;
++#if OIIO_VERSION >= OIIO_MAKE_VERSION(2, 4, 0)
++  OIIO::ustring ustr_;
++
++  const OIIO::ustring &ustr() const
++  {
++    return ustr_;
++  }
+ 
+  public:
+   UString() = default;
+   explicit UString(const StringRef str) : ustr_(std::string_view(str)) {}
++#else
++  /* OIIO 2.2's ustring has user-defined copy operations, so it is not trivially copyable and
++   * can't be stored in the std::atomic used by operator""_ustr. Store its interned character
++   * pointer instead and rebuild the (pointer-sized) ustring on access. */
++  const char *chars_ = nullptr;
++
++  OIIO::ustring ustr() const
++  {
++    return OIIO::ustring::from_unique(chars_);
++  }
++
++ public:
++  UString() = default;
++  explicit UString(const StringRef str)
++      : chars_(OIIO::ustring(OIIO::string_view(str.data(), size_t(str.size()))).c_str())
++  {
++  }
++#endif
+ 
+   /** A constructor that is meant to generate as little code as possible at the call site. */
+   static UString from_ptr_noinline(const char *str);
+@@ -44,22 +68,22 @@ class UString {
+    */
+   StringRefNull ref() const
+   {
+-    return StringRefNull(ustr_.c_str(), ustr_.length());
++    return StringRefNull(ustr().c_str(), ustr().length());
+   }
+ 
+   const std::string &string() const
+   {
+-    return ustr_.string();
++    return ustr().string();
+   }
+ 
+   const char *c_str() const
+   {
+-    return ustr_.c_str();
++    return ustr().c_str();
+   }
+ 
+   friend bool operator==(const UString &a, const UString &b)
+   {
+-    return a.ustr_ == b.ustr_;
++    return a.ustr() == b.ustr();
+   }
+ 
+   friend bool operator==(const UString &a, const StringRef b)
+@@ -69,24 +93,24 @@ class UString {
+ 
+   uint64_t hash() const
+   {
+-    return ustr_.hash();
++    return ustr().hash();
+   }
+ 
+   int64_t size() const
+   {
+-    return int64_t(ustr_.size());
++    return int64_t(ustr().size());
+   }
+ 
+   bool is_empty() const
+   {
+-    return ustr_.empty();
++    return ustr().empty();
+   }
+ 
+   char operator[](const int64_t i) const
+   {
+     /* Accessing null char at end is allowed too. */
+     BLI_assert(i >= 0 && i <= this->size());
+-    return ustr_[i];
++    return ustr()[i];
+   }
+ };
+ 
+@@ -107,7 +131,12 @@ template<> struct DefaultHash<UString> {
+   constexpr uint64_t operator()(const StringRef value) const
+   {
+     /* This is the hash function used by OpenImageIO::ustring::make_unique internally. */
+-    return OpenImageIO::Strutil::strhash64(value.size(), value.data());
++#if OIIO_VERSION >= OIIO_MAKE_VERSION(2, 4, 0)
++    return OIIO::Strutil::strhash64(value.size(), value.data());
++#else
++    /* OIIO 2.2 has no strhash64; its ustring hashes with strhash (returns 0 for empty). */
++    return OIIO::Strutil::strhash(OIIO::string_view(value.data(), size_t(value.size())));
++#endif
+   }
+ };
+ 
+-- 
+2.34.1
+
+
+From af5751e1d4ffcd291955458e2c1887ab092a211b Mon Sep 17 00:00:00 2001
+From: John Zheng <bluevisor@gmail.com>
+Date: Mon, 19 Oct 2026 18:36:47 -0700
+Subject: [PATCH 4/5] BLI: format UString with fmt < 10 (no format_as support)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ source/blender/blenlib/BLI_ustring.hh | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/source/blender/blenlib/BLI_ustring.hh b/source/blender/blenlib/BLI_ustring.hh
+index d117c6c7487..1db2b86d5a2 100644
+--- a/source/blender/blenlib/BLI_ustring.hh
++++ b/source/blender/blenlib/BLI_ustring.hh
+@@ -191,4 +191,21 @@ namespace fmt {
+ 
+ template<> struct is_range<blender::UString, char> : std::false_type {};
+ 
++#if FMT_VERSION < 100000
++/* fmt < 10 ignores #format_as. Forward types that only provide `format_as` returning a
++ * `std::string_view` (e.g. #blender::UString) to the string formatter instead. */
++template<typename T>
++struct formatter<
++    T,
++    char,
++    std::enable_if_t<!std::is_convertible_v<T, std::string_view> &&
++                     std::is_same_v<decltype(format_as(std::declval<const T &>())),
++                                    std::string_view>>> : formatter<std::string_view> {
++  template<typename FormatContext> auto format(const T &value, FormatContext &ctx) const
++  {
++    return formatter<std::string_view>::format(format_as(value), ctx);
++  }
++};
++#endif
++
+ }  // namespace fmt
+-- 
+2.34.1
+
+
+From 6ec81c74c5306afd1a45c11df091a0b315b030e5 Mon Sep 17 00:00:00 2001
+From: John Zheng <bluevisor@gmail.com>
+Date: Mon, 19 Oct 2026 19:37:01 -0700
+Subject: [PATCH 5/5] Nodes: drop fmt 8 workaround in format string node (now
+ built against fmt 12)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ source/blender/nodes/function/nodes/node_fn_format_string.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/source/blender/nodes/function/nodes/node_fn_format_string.cc b/source/blender/nodes/function/nodes/node_fn_format_string.cc
+index 4a82c3bf3f6..5730d128140 100644
+--- a/source/blender/nodes/function/nodes/node_fn_format_string.cc
++++ b/source/blender/nodes/function/nodes/node_fn_format_string.cc
+@@ -454,7 +454,7 @@ static std::optional<ProcessedPythonCompatibleFormat> preprocess_python_compatib
+   return result;
+ }
+ 
+-static void format_with_fmt(const fmt::basic_runtime<char> format,
++static void format_with_fmt(const fmt::runtime_format_string<> format,
+                             const GVArray &input,
+                             const GVArray *widths,
+                             const GVArray *precisions,
+-- 
+2.34.1
+
